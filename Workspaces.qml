@@ -111,7 +111,9 @@ BarWidget {
     item.color = root.cleanColor(item.color)
     item.templates = LayoutModel.cleanTemplates(item.templates)
     item.autoLaunchTemplateId = LayoutModel.cleanAutoLaunchTemplateId(item.autoLaunchTemplateId, item.templates)
+    item.icon = root.cleanIcon(item.icon)
     if (item.style === "app-icon") delete item.style
+    if (item.icon === "") delete item.icon
     if (item.name === "") delete item.name
     if (item.color === "") delete item.color
     if (item.templates.length === 0) delete item.templates
@@ -150,6 +152,25 @@ BarWidget {
   function setColor(key, value) { root.updateEntry(key, { color: value }) }
   function setTemplates(key, value) { return root.updateEntry(key, { templates: value }) }
   function setAutoLaunchTemplateId(key, value) { root.updateEntry(key, { autoLaunchTemplateId: value }) }
+  // A workspace's own icon: one of the known apps, or "" to show its windows.
+  function cleanIcon(value) {
+    var app = IconRules.appByKey(value)
+    return app ? app.key : ""
+  }
+  function iconKeyFor(key) { return root.cleanIcon(root.entry(key).icon) }
+  function setIcon(key, value) { root.updateEntry(key, { icon: root.cleanIcon(value) }) }
+  function iconChoices() {
+    return IconRules.apps.map(function(app) { return { value: app.key, label: app.label } })
+  }
+  function customGlyphFor(key) {
+    var app = IconRules.appByKey(root.iconKeyFor(key))
+    return app ? app.glyph : ""
+  }
+  // A full-colour logo file for this workspace's icon, or "" to use the glyph.
+  function customImageFor(key) {
+    var app = IconRules.appByKey(root.iconKeyFor(key))
+    return app && app.image ? Qt.resolvedUrl("icons/" + app.image) : ""
+  }
   function loadMetadata(payload) {
     try {
       var parsed = JSON.parse(payload || "{}"), source = parsed && parsed.workspaces ? parsed.workspaces : {}, next = {}
@@ -257,7 +278,8 @@ BarWidget {
     for (var i = 0; i < values.length; i++) if (root.validId(values[i].id)) out.push(values[i].id)
     return out
   }
-  readonly property int activeId: Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0
+  // This bar's own monitor's active desktop, so each bar highlights its own.
+  readonly property int activeId: root.hyprMonitor && root.hyprMonitor.activeWorkspace ? root.hyprMonitor.activeWorkspace.id : 0
   property string focusedWindowAddress: ""
   property bool receivedWindowFocusEvent: false
   readonly property var barWindow: root.QsWindow ? root.QsWindow.window : null
@@ -267,6 +289,12 @@ BarWidget {
     for (var i = 0; i < monitors.length; i++) if (String(monitors[i].name || "") === root.screenName) return monitors[i]
     return null
   }
+  // Each monitor owns the block of desktop IDs (monitor id + 1) * 100 + desktop
+  // (see ~/.local/bin/desktop). This bar only lists its own block and shows
+  // the desktop number (1, 2, 3...) rather than the raw ID.
+  readonly property int monitorBase: root.hyprMonitor ? (Number(root.hyprMonitor.id) + 1) * 100 : 100
+  function deskNumber(id) { return id - root.monitorBase }
+  function onThisMonitor(id) { return id > root.monitorBase && id < root.monitorBase + 100 }
   readonly property var scratchpadWorkspace: {
     var _ = root.revision, values = Hyprland.workspaces.values
     if (!root.showScratchpad) return null
@@ -296,10 +324,11 @@ BarWidget {
     return root.windowAddress(window)
   }))
   readonly property var visibleIds: {
-    var _ = root.revision, ids = [1, 2, 3, 4, 5], candidates = root.runtimeIds.concat(root.metadataIds())
+    var _ = root.revision, ids = [1, 2, 3, 4, 5].map(function(n) { return root.monitorBase + n }), candidates = root.runtimeIds.concat(root.metadataIds())
     if (root.validId(root.activeId)) candidates.push(root.activeId)
     for (var i = 0; i < candidates.length; i++) {
       var id = candidates[i]
+      if (!root.onThisMonitor(id)) continue
       if (root.occupied(id) || root.validId(root.activeId) && id === root.activeId || root.metadataIds().indexOf(id) !== -1) if (ids.indexOf(id) === -1) ids.push(id)
     }
     ids.sort(function(a, b) { return a - b }); return ids
@@ -310,12 +339,76 @@ BarWidget {
   function windowInitialClass(t) { var ipc = t ? t.lastIpcObject : null; return String((ipc && ipc.initialClass) || (t && t.initialClass) || "") }
   function windowInitialTitle(t) { var ipc = t ? t.lastIpcObject : null; return String((ipc && ipc.initialTitle) || (t && t.initialTitle) || "") }
   function iconFor(t) {
+    var app = IconRules.appFor(root.windowClass(t).toLowerCase())
+    if (app) return app.glyph
+    // Web apps match on their site, not on the chrome-<host> class, which
+    // would otherwise hit the generic browser rule.
+    var host = root.webHost(t)
+    if (host !== "") return IconRules.webGlyph(host) || IconRules.webFallback
     return IconRules.resolve(
       root.windowClass(t).toLowerCase(),
       root.windowTitle(t).toLowerCase(),
       root.windowInitialClass(t).toLowerCase(),
       root.windowInitialTitle(t).toLowerCase()
     )
+  }
+  function keepsNumber(t) { return IconRules.keepsNumber(root.windowClass(t).toLowerCase(), root.windowInitialClass(t).toLowerCase()) }
+  // app-icon style drops the number when the workspace holds one app that is
+  // not a browser or terminal.
+  function showsNumber(key) {
+    if (root.styleFor(key) === "app-icon") {
+      var ws = root.workspaceForTarget(key), tl = ws && ws.toplevels ? ws.toplevels.values : []
+      if (tl.length === 1 && !root.keepsNumber(tl[0])) return false
+    }
+    return true
+  }
+  // Web apps run as `chromium --app=URL`, with a window class of
+  // chrome-<host>__<path>-<profile>. Their icon is fetched from the site once
+  // (scripts/fetch-favicon.sh) and cached; until it arrives, or if the site has
+  // none, the glyph shows.
+  readonly property string faviconDir: Quickshell.env("HOME") + "/.cache/workspace-display/favicons"
+  readonly property string faviconScript: Quickshell.env("HOME") + "/.config/omarchy/plugins/jarod.workspace-display/scripts/fetch-favicon.sh"
+  property var faviconState: ({})
+  property var faviconQueue: []
+  property string faviconCurrent: ""
+  function webHost(t) {
+    var m = /^chrome-([a-z0-9.-]+)__.*-[^-]*$/i.exec(root.windowClass(t))
+    return m ? m[1].toLowerCase() : ""
+  }
+  function faviconPath(host) { return root.faviconDir + "/" + host + ".png" }
+  function webIconFor(t) {
+    var host = root.webHost(t)
+    // A themed glyph, from a known app or a site rule, beats the favicon.
+    if (host === "" || IconRules.appFor(root.windowClass(t).toLowerCase()) || IconRules.webGlyph(host) !== "") return ""
+    var logo = IconRules.webLogo(host)
+    if (logo !== "") return Qt.resolvedUrl("icons/" + logo)
+    var state = root.faviconState[host]
+    if (state === "ready") return "file://" + root.faviconPath(host)
+    if (state === undefined) Qt.callLater(root.requestFavicon, host)
+    return ""
+  }
+  // Bundled logos are single-colour and follow the bar colour; favicons do not.
+  function webIconTinted(t) { return IconRules.webLogo(root.webHost(t)) !== "" }
+  function requestFavicon(host) {
+    if (root.faviconState[host] !== undefined) return
+    var next = Object.assign({}, root.faviconState); next[host] = "pending"; root.faviconState = next
+    root.faviconQueue = root.faviconQueue.concat([host])
+    root.runNextFavicon()
+  }
+  function runNextFavicon() {
+    if (faviconProcess.running || root.faviconQueue.length === 0) return
+    root.faviconCurrent = root.faviconQueue[0]
+    root.faviconQueue = root.faviconQueue.slice(1)
+    faviconProcess.command = ["bash", root.faviconScript, root.faviconCurrent, root.faviconPath(root.faviconCurrent)]
+    faviconProcess.running = true
+  }
+  Process {
+    id: faviconProcess
+    onExited: function(exitCode) {
+      var next = Object.assign({}, root.faviconState); next[root.faviconCurrent] = exitCode === 0 ? "ready" : "missing"
+      root.faviconState = next
+      root.runNextFavicon()
+    }
   }
   function previewFor(key) {
     var ws = root.workspaceForTarget(key), icons = ws && ws.toplevels ? ws.toplevels.values : []
@@ -808,7 +901,14 @@ BarWidget {
     if (ws) ws.activate()
     else if (root.bar) root.bar.run("hyprctl dispatch " + Util.shellQuote('hl.dsp.focus({ workspace = "' + id + '" })'))
   }
-  function targetIsFocused(key) { return root.isScratchpadTarget(key) ? root.scratchpadOpen : root.activeId === Number(key) }
+  // Any monitor, not this bar's: the login queue runs in whichever bar won the
+  // claim, and its targets may be pinned to the other monitor.
+  function workspaceIsActive(id) {
+    var monitors = Hyprland.monitors.values
+    for (var i = 0; i < monitors.length; i++) if (monitors[i].activeWorkspace && monitors[i].activeWorkspace.id === id) return true
+    return false
+  }
+  function targetIsFocused(key) { return root.isScratchpadTarget(key) ? root.scratchpadOpen : root.workspaceIsActive(Number(key)) }
   function focusTarget(key) {
     if (root.isScratchpadTarget(key)) {
       if (!root.scratchpadOpen) root.toggleScratchpad()
@@ -970,7 +1070,9 @@ BarWidget {
         id: chipLabel
         textFormat: Text.PlainText
         text: chip.displayStyle === "workspace-name" ? root.displayNameFor(chip.workspaceKey)
-          : (chip.special ? root.scratchpadLabel : chip.workspaceKey)
+          : (chip.special ? root.scratchpadLabel : String(root.deskNumber(Number(chip.workspaceKey))))
+        // A chosen workspace icon replaces the number; a lone non-browser app's icon can too.
+        visible: chip.special || (root.iconKeyFor(chip.workspaceKey) === "" && root.showsNumber(chip.workspaceKey))
         color: chip.active ? chip.focusInk
           : chip.customColor ? chip.focusColor : Util.alpha(root.foreground, chip.occupied ? 0.85 : 0.60)
         font.family: chip.fontFamily
@@ -987,8 +1089,29 @@ BarWidget {
         text: chipLabel.text
       }
 
+      Text {
+        visible: !chip.special && root.iconKeyFor(chip.workspaceKey) !== "" && root.customImageFor(chip.workspaceKey) === ""
+        textFormat: Text.PlainText
+        text: root.customGlyphFor(chip.workspaceKey)
+        color: chipLabel.color
+        font.family: chip.fontFamily
+        font.pixelSize: Style.font.body
+        renderType: Text.NativeRendering
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      // Full-colour app logos are drawn as they are, not tinted.
+      Image {
+        visible: !chip.special && root.iconKeyFor(chip.workspaceKey) !== "" && root.customImageFor(chip.workspaceKey) !== ""
+        source: root.customImageFor(chip.workspaceKey)
+        width: Math.round(Style.font.body * 1.2); height: width
+        anchors.verticalCenter: parent.verticalCenter
+        smooth: true; mipmap: true
+        fillMode: Image.PreserveAspectFit
+      }
+
       Repeater {
-        model: chip.occupied && (chip.special ? chip.displayStyle !== "workspace-name" : chip.displayStyle === "app-icon")
+        model: chip.occupied && (chip.special || root.iconKeyFor(chip.workspaceKey) === "")
+          && (chip.special ? chip.displayStyle !== "workspace-name" : chip.displayStyle === "app-icon")
           ? chip.displayedWindows : []
         Item {
           id: windowIcon
@@ -996,14 +1119,26 @@ BarWidget {
 
           readonly property bool focused: root.hyprMonitor !== null && root.hyprMonitor === Hyprland.focusedMonitor
             && root.focusedWindowAddress !== "" && root.focusedWindowAddress === root.windowAddress(modelData)
+          readonly property bool imageShown: webImage.showImage
           width: Style.bar.iconCanvas
           height: chipContent.height
+
+          WindowIcon {
+            id: webImage
+            anchors.centerIn: parent
+            visible: showImage
+            imageSource: root.webIconFor(windowIcon.modelData)
+            tinted: root.webIconTinted(windowIcon.modelData)
+            color: glyph.color
+            fontFamily: chip.fontFamily
+            size: Style.bar.iconSize
+          }
 
           Loader {
             id: contour
             readonly property int padding: 3
             readonly property int samplesPerPixel: 4
-            active: windowIcon.focused
+            active: windowIcon.focused && !windowIcon.imageShown
             x: -padding
             y: -padding
             width: (windowIcon.width + 2 * padding) * samplesPerPixel
@@ -1059,7 +1194,7 @@ BarWidget {
           OpticalGlyph {
             id: glyph
             anchors.fill: parent
-            visible: !contour.item || !contour.item.hasPainted
+            visible: !windowIcon.imageShown && (!contour.item || !contour.item.hasPainted)
             fontFamily: chip.fontFamily
             fontSize: Style.bar.iconFont
             paintedSize: Math.min(Style.bar.iconCanvas, Style.bar.iconSize + Style.space(2))
@@ -1228,6 +1363,11 @@ BarWidget {
       onCommitted: function(hex) {
         root.setColor(root.editedTargetKey, hex)
         root.editorPreviewColor = root.colorFor(root.editedTargetKey)
+      }
+      onCleared: {
+        root.setColor(root.editedTargetKey, "")
+        root.editorPickerOpen = false
+        root.editorPreviewColor = ""
       }
     }
   }
